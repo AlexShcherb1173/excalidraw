@@ -144,6 +144,12 @@ export interface ExcalidrawElementWithCanvas {
   imageCrop: ExcalidrawImageElement["crop"] | null;
   containingFrameOpacity: number;
   boundTextCanvas: HTMLCanvasElement;
+  /**
+   * When set, overrides the canvas origin placement in drawElementFromCanvas.
+   * Used by the incremental freedraw rendering path. Scene coordinates.
+   */
+  canvasOriginSceneX?: number;
+  canvasOriginSceneY?: number;
 }
 
 const cappedElementCanvasSize = (
@@ -384,6 +390,349 @@ const drawImagePlaceholder = (
   );
 };
 
+// ─── Freedraw predicted-point store ─────────────────────────────────────────
+// Keyed by element ID.  Coordinates are in element-local scene units
+// (i.e. relative to element.x / element.y), matching the format of
+// ExcalidrawFreeDrawElement.points.
+const freedrawPredictedPoints = new Map<string, readonly [number, number]>();
+
+/**
+ * Sets (or clears) the predicted next point for a freedraw element that is
+ * currently being drawn.  Call from the pointer-move handler using the first
+ * entry returned by PointerEvent.getPredictedEvents().  Call with `null` when
+ * the stroke is finalised so the ghost segment is no longer rendered.
+ */
+export const setFreeDrawPredictedPoint = (
+  elementId: string,
+  point: readonly [number, number] | null,
+): void => {
+  if (point !== null) {
+    freedrawPredictedPoints.set(elementId, point);
+  } else {
+    freedrawPredictedPoints.delete(elementId);
+  }
+};
+
+const DEFAULT_FREEDRAW_PRESSURE = 0.5;
+
+/**
+ * Draws a single tapered capsule (variable-width filled stroke segment) from
+ * (x0,y0) with radius r0 to (x1,y1) with radius r1.  The shape is a filled
+ * path consisting of a back semicircle at the start, a straight side on each
+ * side, and a front semicircle at the end, so that adjacent segments sharing
+ * a point use the same radius and produce a seamlessly continuous stroke.
+ */
+const drawTaperedCapsule = (
+  context: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  r0: number,
+  x1: number,
+  y1: number,
+  r1: number,
+) => {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  const r = Math.max(r0, r1);
+
+  if (len < r / 2) {
+    // Degenerate segment — draw a filled circle at the larger radius
+    context.beginPath();
+    context.arc((x0 + x1) / 2, (y0 + y1) / 2, r, 0, Math.PI * 2);
+    context.fill();
+    return;
+  }
+
+  const angle = Math.atan2(dy, dx);
+  const px = -dy / len; // perpendicular unit x = -sin(angle)
+  const py = dx / len; // perpendicular unit y =  cos(angle)
+
+  context.beginPath();
+  // Back semicircle at P0: clockwise from (P0 + perp*r0) through (back of P0) to (P0 - perp*r0)
+  context.arc(x0, y0, r0, angle + Math.PI / 2, angle - Math.PI / 2, false);
+  // Neg-perp side: P0 - perp*r0  →  P1 - perp*r1  (arc endpoint is already P0 - perp*r0)
+  context.lineTo(x1 - px * r1, y1 - py * r1);
+  // Front semicircle at P1: clockwise from (P1 - perp*r1) through (front of P1) to (P1 + perp*r1)
+  context.arc(x1, y1, r1, angle - Math.PI / 2, angle + Math.PI / 2, false);
+  // Perp side: P1 + perp*r1  →  P0 + perp*r0
+  context.lineTo(x0 + px * r0, y0 + py * r0);
+  context.closePath();
+  context.fill();
+};
+
+/**
+ * Target spacing (in scene units) between consecutive capsule sub-segments
+ * produced by the Catmull-Rom bezier subdivision.  Smaller values give
+ * smoother curves at the cost of more draw calls.
+ */
+const BEZIER_SUBDIVIDE_TARGET_SPACING = 3;
+
+/**
+ * Half-width (in samples) of the triangular smoothing kernel applied to raw
+ * pressure values before computing stroke radii.  A radius of R means each
+ * pressure sample is averaged with R neighbours on each side, weighted
+ * linearly so the centre sample has weight R+1 and the outermost weight 1.
+ * Larger values produce a smoother, more uniform stroke width.
+ */
+const PRESSURE_SMOOTHING_RADIUS = 6;
+
+/**
+ * Returns the Catmull-Rom tangent vector at points[i], using the neighbouring
+ * points for a uniform parameterisation.  At the first point a one-sided
+ * forward tangent is used.  At the last real point, `predictedPoint` (if
+ * supplied) stands in for the missing next neighbour so the stroke tip curves
+ * smoothly toward the predicted pen position.
+ */
+const getCatmullRomTangent = (
+  points: readonly (readonly [number, number])[],
+  i: number,
+  predictedPoint: readonly [number, number] | undefined,
+): [number, number] => {
+  const N = points.length;
+  const cur = points[i];
+
+  // Determine the "next" point: real neighbour, predicted point, or mirrored.
+  let next: readonly [number, number];
+  if (i < N - 1) {
+    next = points[i + 1];
+  } else if (predictedPoint !== undefined) {
+    next = predictedPoint;
+  } else {
+    // Mirror back across cur to get a forward tangent at the last point.
+    const prev2 = i > 0 ? points[i - 1] : cur;
+    next = [2 * cur[0] - prev2[0], 2 * cur[1] - prev2[1]];
+  }
+
+  let tx: number;
+  let ty: number;
+
+  if (i === 0) {
+    // One-sided tangent at the first point.
+    tx = (next[0] - cur[0]) * 0.5;
+    ty = (next[1] - cur[1]) * 0.5;
+  } else {
+    const prev = points[i - 1];
+    tx = (next[0] - prev[0]) * 0.5;
+    ty = (next[1] - prev[1]) * 0.5;
+  }
+
+  // Chord-length clamping (PCHIP-style):
+  // |t| <= 3 * min(chord_to_prev, chord_to_next).
+  const magSq = tx * tx + ty * ty;
+  if (magSq > 0) {
+    const dNx = next[0] - cur[0];
+    const dNy = next[1] - cur[1];
+    const chordNext = Math.sqrt(dNx * dNx + dNy * dNy);
+    let chordPrev = chordNext;
+    if (i > 0) {
+      const prev = points[i - 1];
+      const dPx = cur[0] - prev[0];
+      const dPy = cur[1] - prev[1];
+      chordPrev = Math.sqrt(dPx * dPx + dPy * dPy);
+    }
+    const maxMag = 3 * Math.min(chordNext, chordPrev);
+    const mag = Math.sqrt(magSq);
+    if (mag > maxMag) {
+      const scale = maxMag / mag;
+      tx *= scale;
+      ty *= scale;
+    }
+  }
+
+  return [tx, ty];
+};
+
+/**
+ * Draws one bezier-subdivided tapered segment from p0 (radius r0) to p1
+ * (radius r1). t0/t1 are the Catmull-Rom tangents at p0 and p1 respectively.
+ * The segment is sampled at BEZIER_SUBDIVIDE_TARGET_SPACING scene-unit
+ * intervals and each sub-interval is drawn as a tapered capsule.
+ */
+const drawSubdividedSegment = (
+  context: CanvasRenderingContext2D,
+  p0x: number,
+  p0y: number,
+  r0: number,
+  p1x: number,
+  p1y: number,
+  r1: number,
+  t0x: number,
+  t0y: number,
+  t1x: number,
+  t1y: number,
+) => {
+  const segLen = Math.sqrt((p1x - p0x) ** 2 + (p1y - p0y) ** 2);
+  const nSubdiv = Math.max(
+    1,
+    Math.ceil(segLen / BEZIER_SUBDIVIDE_TARGET_SPACING),
+  );
+
+  // Cubic Bezier control points derived from Catmull-Rom tangents.
+  const cp1x = p0x + t0x / 3;
+  const cp1y = p0y + t0y / 3;
+  const cp2x = p1x - t1x / 3;
+  const cp2y = p1y - t1y / 3;
+
+  let prevX = p0x;
+  let prevY = p0y;
+  let prevR = r0;
+
+  for (let k = 1; k <= nSubdiv; k++) {
+    const t = k / nSubdiv;
+    const mt = 1 - t;
+    const mt2 = mt * mt;
+    const t2 = t * t;
+    const mt3 = mt2 * mt;
+    const t3 = t2 * t;
+    const mt2t3 = 3 * mt2 * t;
+    const mtt23 = 3 * mt * t2;
+
+    const x = mt3 * p0x + mt2t3 * cp1x + mtt23 * cp2x + t3 * p1x;
+    const y = mt3 * p0y + mt2t3 * cp1y + mtt23 * cp2y + t3 * p1y;
+    const r = r0 + (r1 - r0) * t;
+
+    drawTaperedCapsule(context, prevX, prevY, prevR, x, y, r);
+    prevX = x;
+    prevY = y;
+    prevR = r;
+  }
+};
+
+/**
+ * Draws freedraw points as bezier-subdivided, pressure-aware tapered capsule
+ * segments.  Consecutive real points are connected with Catmull-Rom cubic
+ * bezier curves so the rendered stroke is smooth even when input samples are
+ * sparse.  When `predictedPoint` is supplied it is used as the tangent hint at
+ * the tip of the stroke and an additional ghost segment is drawn toward it,
+ * compensating for pointer-event latency.
+ *
+ * @param fromIndex  Draw segments starting from this index (inclusive).
+ *                   Pass 0 to draw everything.
+ * @param predictedPoint  Element-local scene coords of the first predicted
+ *                        pointer event, used for tangent and ghost rendering.
+ */
+const drawFreeDrawSegments = (
+  element: ExcalidrawFreeDrawElement,
+  context: CanvasRenderingContext2D,
+  renderConfig: StaticCanvasRenderConfig,
+  fromIndex: number,
+  predictedPoint?: readonly [number, number],
+) => {
+  const { points, pressures } = element;
+  const N = points.length;
+  const strokeColor =
+    renderConfig.theme === THEME.DARK
+      ? applyDarkModeFilter(element.strokeColor)
+      : element.strokeColor;
+
+  context.fillStyle = strokeColor;
+
+  const baseRadius = (element.strokeWidth * 1.25) / 2;
+
+  // Causal (one-sided) triangular-kernel weighted average of past pressure
+  // samples.  Only looks backward [i-R .. i], so a newly-arrived point never
+  // retroactively changes the smoothed pressure of any previously rendered
+  // segment.  This ensures live and final renders are identical at all points.
+  // When simulatePressure is true, constant pressure is used for all points.
+  const getSmoothedPressure = (i: number): number => {
+    if (element.simulatePressure || pressures.length === 0) {
+      return DEFAULT_FREEDRAW_PRESSURE;
+    }
+    let sum = 0;
+    let totalWeight = 0;
+    for (let k = -PRESSURE_SMOOTHING_RADIUS; k <= 0; k++) {
+      const idx = i + k;
+      if (idx < 0) {
+        continue;
+      }
+      const p =
+        idx < pressures.length ? pressures[idx] : DEFAULT_FREEDRAW_PRESSURE;
+      const w = PRESSURE_SMOOTHING_RADIUS + 1 + k; // 1 at i-R, R+1 at i
+      sum += p * w;
+      totalWeight += w;
+    }
+    return totalWeight > 0 ? sum / totalWeight : DEFAULT_FREEDRAW_PRESSURE;
+  };
+
+  if (fromIndex === 0 && N === 1) {
+    // Single-point stroke → filled circle (dot)
+    const r = baseRadius * getSmoothedPressure(0) * 2;
+    context.beginPath();
+    context.arc(points[0][0], points[0][1], r, 0, Math.PI * 2);
+    context.fill();
+    // Draw ghost circle at predicted point if available
+    if (predictedPoint !== undefined) {
+      context.beginPath();
+      context.arc(predictedPoint[0], predictedPoint[1], r, 0, Math.PI * 2);
+      context.fill();
+    }
+    return;
+  }
+
+  const start = Math.max(fromIndex, 1);
+  for (let i = start; i < N; i++) {
+    const p0 = points[i - 1];
+    const p1 = points[i];
+    // Very first pressure values are often unreliable,
+    // so for the first couple of segments use a radius
+    const r0 = baseRadius * getSmoothedPressure(i - 1) * 2;
+    const r1 = baseRadius * getSmoothedPressure(i) * 2;
+
+    // Catmull-Rom tangents.  At the last real point, use predictedPoint as
+    // the look-ahead so the tip curves smoothly toward the expected position.
+    const isLastPoint = i === N - 1;
+    const t0 = getCatmullRomTangent(points, i - 1, undefined);
+    const t1 = getCatmullRomTangent(
+      points,
+      i,
+      isLastPoint ? predictedPoint : undefined,
+    );
+
+    drawSubdividedSegment(
+      context,
+      p0[0],
+      p0[1],
+      r0,
+      p1[0],
+      p1[1],
+      r1,
+      t0[0],
+      t0[1],
+      t1[0],
+      t1[1],
+    );
+  }
+
+  // Ghost segment: extend the visible stroke toward the predicted point to
+  // compensate for pointer-event latency.  This segment is overwritten when
+  // the next real pointer event arrives.
+  if (predictedPoint !== undefined && N >= 1) {
+    const lastPt = points[N - 1];
+    const r0 = baseRadius * getSmoothedPressure(N - 1) * 2;
+
+    // Tangent at the last real point (with predicted look-ahead)
+    const t0 = getCatmullRomTangent(points, N - 1, predictedPoint);
+    // Forward tangent at the predicted point itself
+    const fwdX = predictedPoint[0] - lastPt[0];
+    const fwdY = predictedPoint[1] - lastPt[1];
+
+    drawSubdividedSegment(
+      context,
+      lastPt[0],
+      lastPt[1],
+      r0,
+      predictedPoint[0],
+      predictedPoint[1],
+      r0, // hold pressure at the tip
+      t0[0],
+      t0[1],
+      fwdX,
+      fwdY,
+    );
+  }
+};
+
 const drawElementOnCanvas = (
   element: NonDeletedExcalidrawElement,
   rc: RoughCanvas,
@@ -415,23 +764,8 @@ const drawElementOnCanvas = (
       break;
     }
     case "freedraw": {
-      // Draw directly to canvas
       context.save();
-
-      const shapes = ShapeCache.generateElementShape(element, renderConfig);
-
-      for (const shape of shapes) {
-        if (typeof shape === "string") {
-          context.fillStyle =
-            renderConfig.theme === THEME.DARK
-              ? applyDarkModeFilter(element.strokeColor)
-              : element.strokeColor;
-          context.fill(new Path2D(shape));
-        } else {
-          rc.draw(shape);
-        }
-      }
-
+      drawFreeDrawSegments(element, context, renderConfig, 0);
       context.restore();
       break;
     }
@@ -605,6 +939,221 @@ export const elementWithCanvasCache = new WeakMap<
   ExcalidrawElementWithCanvas
 >();
 
+// ─── Incremental freedraw canvas cache ────────────────────────────────────────
+// A separate WeakMap that survives ShapeCache.delete() calls so that the raster
+// accumulates new capsule segments without full regeneration on every added point.
+
+const FREEDRAW_CANVAS_OVERSHOOT_MIN = 200; // screen pixels — minimum extra lookahead space on each side (divided by scale at use)
+const FREEDRAW_CANVAS_OVERSHOOT_FACTOR = 0.5; // allocate current_dimension * factor extra on each side
+
+interface FreeDrawIncrementalCanvas {
+  canvas: HTMLCanvasElement;
+  lastRenderedPointCount: number;
+  canvasOriginSceneX: number;
+  canvasOriginSceneY: number;
+  /** Scene bounds guaranteed to be visible inside this canvas (without padding) */
+  canvasAllocX1: number;
+  canvasAllocY1: number;
+  canvasAllocX2: number;
+  canvasAllocY2: number;
+  scale: number;
+  theme: AppState["theme"];
+}
+
+const freedrawIncrementalCache = new WeakMap<
+  ExcalidrawFreeDrawElement,
+  FreeDrawIncrementalCanvas
+>();
+
+/**
+ * Generates or incrementally updates a raster canvas for a freedraw element
+ * that is being actively drawn. Unlike the standard element canvas cache, this
+ * cache is NOT cleared on each mutateElement call, allowing new segments to be
+ * appended without full regeneration.
+ *
+ * When element bounds grow beyond the over-allocated canvas, the existing raster
+ * is copied into a new larger canvas before appending the next segments.
+ */
+const generateOrUpdateFreeDrawIncrementalCanvas = (
+  element: ExcalidrawFreeDrawElement,
+  elementsMap: NonDeletedSceneElementsMap,
+  zoom: Zoom,
+  renderConfig: StaticCanvasRenderConfig,
+  appState: StaticCanvasAppState | InteractiveCanvasAppState,
+): ExcalidrawElementWithCanvas | null => {
+  const scale = zoom.value;
+  const dpr = window.devicePixelRatio;
+  const padding = getCanvasPadding(element);
+  const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+  const containingFrameOpacity =
+    getContainingFrame(element, elementsMap)?.opacity || 100;
+
+  const prevInc = freedrawIncrementalCache.get(element);
+
+  const boundsExceeded =
+    prevInc !== undefined &&
+    (x1 < prevInc.canvasAllocX1 ||
+      y1 < prevInc.canvasAllocY1 ||
+      x2 > prevInc.canvasAllocX2 ||
+      y2 > prevInc.canvasAllocY2);
+
+  const needsAlloc =
+    prevInc === undefined ||
+    boundsExceeded ||
+    prevInc.scale !== scale ||
+    prevInc.theme !== appState.theme;
+
+  let canvas: HTMLCanvasElement;
+  let canvasOriginSceneX: number;
+  let canvasOriginSceneY: number;
+  let fromIndex: number;
+  let canvasScale: number;
+
+  if (needsAlloc) {
+    // Over-allocate proportionally to the current bounding box, like std::vector doubling,
+    // so fast large strokes trigger far fewer reallocations. The over-sized canvas is
+    // discarded on stroke finalisation so the memory waste is only transient.
+    const overshootX = Math.max(
+      FREEDRAW_CANVAS_OVERSHOOT_MIN / scale, // convert screen-pixel budget to scene units
+      (x2 - x1) * FREEDRAW_CANVAS_OVERSHOOT_FACTOR,
+    );
+    const overshootY = Math.max(
+      FREEDRAW_CANVAS_OVERSHOOT_MIN / scale, // convert screen-pixel budget to scene units
+      (y2 - y1) * FREEDRAW_CANVAS_OVERSHOOT_FACTOR,
+    );
+    const allocX1 = x1 - overshootX;
+    const allocY1 = y1 - overshootY;
+    const allocX2 = x2 + overshootX;
+    const allocY2 = y2 + overshootY;
+
+    canvasOriginSceneX = allocX1 - padding / dpr;
+    canvasOriginSceneY = allocY1 - padding / dpr;
+
+    // Raw canvas pixels before zoom scale
+    const rawW = (allocX2 - allocX1) * dpr + padding * 2;
+    const rawH = (allocY2 - allocY1) * dpr + padding * 2;
+
+    // Respect browser canvas size limits
+    const AREA_LIMIT = 16777216;
+    const WIDTH_HEIGHT_LIMIT = 32767;
+    canvasScale = scale;
+    if (
+      rawW * canvasScale > WIDTH_HEIGHT_LIMIT ||
+      rawH * canvasScale > WIDTH_HEIGHT_LIMIT
+    ) {
+      canvasScale = Math.min(
+        WIDTH_HEIGHT_LIMIT / rawW,
+        WIDTH_HEIGHT_LIMIT / rawH,
+      );
+    }
+    if (rawW * rawH * canvasScale * canvasScale > AREA_LIMIT) {
+      canvasScale = Math.sqrt(AREA_LIMIT / (rawW * rawH));
+    }
+
+    const canvasWidth = Math.floor(rawW * canvasScale);
+    const canvasHeight = Math.floor(rawH * canvasScale);
+    if (!canvasWidth || !canvasHeight) {
+      return null;
+    }
+
+    canvas = document.createElement("canvas");
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
+    const context = canvas.getContext("2d")!;
+
+    if (
+      prevInc !== undefined &&
+      boundsExceeded &&
+      prevInc.scale === canvasScale &&
+      prevInc.theme === appState.theme
+    ) {
+      // Copy existing raster to the new canvas at the correct pixel offset.
+      // The shift is determined by how much the canvas origin moved in scene coords.
+      const copyX =
+        (prevInc.canvasOriginSceneX - canvasOriginSceneX) * dpr * canvasScale;
+      const copyY =
+        (prevInc.canvasOriginSceneY - canvasOriginSceneY) * dpr * canvasScale;
+      context.drawImage(prevInc.canvas, copyX, copyY);
+      fromIndex = prevInc.lastRenderedPointCount;
+    } else {
+      // Full regeneration on first canvas, zoom change, or theme change
+      fromIndex = 0;
+    }
+
+    freedrawIncrementalCache.set(element, {
+      canvas,
+      lastRenderedPointCount: fromIndex,
+      canvasOriginSceneX,
+      canvasOriginSceneY,
+      canvasAllocX1: allocX1,
+      canvasAllocY1: allocY1,
+      canvasAllocX2: allocX2,
+      canvasAllocY2: allocY2,
+      scale: canvasScale,
+      theme: appState.theme,
+    });
+  } else {
+    canvas = prevInc.canvas;
+    canvasOriginSceneX = prevInc.canvasOriginSceneX;
+    canvasOriginSceneY = prevInc.canvasOriginSceneY;
+    fromIndex = prevInc.lastRenderedPointCount;
+    canvasScale = prevInc.scale;
+  }
+
+  // Fetch predicted point for this element (set by the pointer-move handler).
+  const predictedPoint = freedrawPredictedPoints.get(element.id);
+
+  // Roll back 2 points so the Catmull-Rom look-ahead tangent at the last
+  // committed segment is redrawn correctly when a new point arrives.
+  // Pressure smoothing is causal (one-sided) so it requires no extra rollback.
+  // Overpainting with an opaque fill is harmless.
+  const drawFrom = Math.max(0, fromIndex - 2);
+
+  // Draw new (and possibly revised) segments plus the ghost toward the
+  // predicted point.
+  if (drawFrom < element.points.length || predictedPoint !== undefined) {
+    const ctx = canvas.getContext("2d")!;
+    const canvasElemOffsetX =
+      (element.x - canvasOriginSceneX) * dpr * canvasScale;
+    const canvasElemOffsetY =
+      (element.y - canvasOriginSceneY) * dpr * canvasScale;
+    ctx.save();
+    ctx.translate(canvasElemOffsetX, canvasElemOffsetY);
+    ctx.scale(dpr * canvasScale, dpr * canvasScale);
+    drawFreeDrawSegments(
+      element,
+      ctx,
+      renderConfig,
+      drawFrom,
+      element.points[element.points.length - 1],
+      //predictedPoint,
+    );
+    ctx.restore();
+
+    // Update lastRenderedPointCount in the cache entry.
+    const inc = freedrawIncrementalCache.get(element)!;
+    inc.lastRenderedPointCount = element.points.length;
+  }
+
+  const inc = freedrawIncrementalCache.get(element)!;
+  return {
+    element,
+    canvas,
+    theme: appState.theme,
+    scale: canvasScale,
+    angle: element.angle,
+    zoomValue: zoom.value,
+    canvasOffsetX: 0,
+    canvasOffsetY: 0,
+    boundTextElementVersion: null,
+    imageCrop: null,
+    containingFrameOpacity,
+    boundTextCanvas: document.createElement("canvas"),
+    canvasOriginSceneX: inc.canvasOriginSceneX,
+    canvasOriginSceneY: inc.canvasOriginSceneY,
+  };
+};
+
 const generateElementWithCanvas = (
   element: NonDeletedExcalidrawElement,
   elementsMap: NonDeletedSceneElementsMap,
@@ -616,6 +1165,24 @@ const generateElementWithCanvas = (
     : {
         value: 1 as NormalizedZoomValue,
       };
+
+  // Incremental rendering path for freedraw elements being actively drawn.
+  // ShapeCache.delete() clears elementWithCanvasCache on every added point, so
+  // we bypass that cache entirely and use freedrawIncrementalCache instead.
+  if (
+    isFreeDrawElement(element) &&
+    "newElement" in appState &&
+    appState.newElement?.id === element.id
+  ) {
+    return generateOrUpdateFreeDrawIncrementalCanvas(
+      element as ExcalidrawFreeDrawElement,
+      elementsMap,
+      zoom,
+      renderConfig,
+      appState,
+    );
+  }
+
   const prevElementWithCanvas = elementWithCanvasCache.get(element);
   const shouldRegenerateBecauseZoom =
     prevElementWithCanvas &&
@@ -718,12 +1285,22 @@ const drawElementFromCanvas = (
     // revert afterwards we don't have account for it during drawing
     context.translate(-cx, -cy);
 
+    // For the incremental freedraw path, the canvas origin is stored explicitly
+    // because the canvas is over-allocated beyond the tight element bounds.
+    const destX =
+      elementWithCanvas.canvasOriginSceneX !== undefined
+        ? (elementWithCanvas.canvasOriginSceneX + appState.scrollX) *
+          window.devicePixelRatio
+        : (x1 + appState.scrollX) * window.devicePixelRatio - padding;
+    const destY =
+      elementWithCanvas.canvasOriginSceneY !== undefined
+        ? (elementWithCanvas.canvasOriginSceneY + appState.scrollY) *
+          window.devicePixelRatio
+        : (y1 + appState.scrollY) * window.devicePixelRatio - padding;
     context.drawImage(
       elementWithCanvas.canvas!,
-      (x1 + appState.scrollX) * window.devicePixelRatio -
-        (padding * elementWithCanvas.scale) / elementWithCanvas.scale,
-      (y1 + appState.scrollY) * window.devicePixelRatio -
-        (padding * elementWithCanvas.scale) / elementWithCanvas.scale,
+      destX,
+      destY,
       elementWithCanvas.canvas!.width / elementWithCanvas.scale,
       elementWithCanvas.canvas!.height / elementWithCanvas.scale,
     );
@@ -751,6 +1328,17 @@ const drawElementFromCanvas = (
   context.restore();
 
   // Clear the nested element we appended to the DOM
+};
+
+/**
+ * Removes the incremental freedraw canvas for the given element.
+ * Call this when a freedraw stroke is finalised so the next render
+ * produces a fresh tight-bounds canvas instead of the over-allocated one.
+ */
+export const invalidateFreeDrawIncrementalCanvas = (
+  element: ExcalidrawFreeDrawElement,
+) => {
+  freedrawIncrementalCache.delete(element);
 };
 
 export const renderSelectionElement = (
@@ -867,6 +1455,14 @@ export const renderElement = (
           return;
         }
 
+        const currentImageSmoothingStatus = context.imageSmoothingEnabled;
+        if (
+          !appState?.shouldCacheIgnoreZoom &&
+          (!element.angle || isRightAngleRads(element.angle))
+        ) {
+          context.imageSmoothingEnabled = false;
+        }
+
         drawElementFromCanvas(
           elementWithCanvas,
           context,
@@ -874,6 +1470,8 @@ export const renderElement = (
           appState,
           allElementsMap,
         );
+
+        context.imageSmoothingEnabled = currentImageSmoothingStatus;
       }
 
       break;

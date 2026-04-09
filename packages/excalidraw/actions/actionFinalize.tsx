@@ -15,6 +15,11 @@ import {
 } from "@excalidraw/element";
 
 import {
+  invalidateFreeDrawIncrementalCanvas,
+  setFreeDrawPredictedPoint,
+} from "@excalidraw/element";
+
+import {
   KEYS,
   arrayToMap,
   invariant,
@@ -312,6 +317,11 @@ export const actionFinalize = register<FormData>({
           },
         }
       : selectedLinearElement;
+
+    if (element && isFreeDrawElement(element)) {
+      invalidateFreeDrawIncrementalCanvas(element);
+      setFreeDrawPredictedPoint(element.id, null);
+    }
 
     return {
       elements: newElements,
